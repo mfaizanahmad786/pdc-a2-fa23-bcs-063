@@ -106,9 +106,13 @@ def find_batch_csv(batch_dir):
     if latest.is_file():
         name = latest.read_text().strip().splitlines()[0].strip() if latest.read_text().strip() else ""
         if name:
-            cand = batch_dir / Path(name).name
-            if cand.is_file():
-                return cand
+            # Jenkins writes the batch stem (e.g. "batch_01"); also accept "batch_01.csv"
+            # or a path like "data/batch_01.csv".
+            base = Path(name).name
+            stem = base[:-4] if base.lower().endswith(".csv") else base
+            for cand in (batch_dir / f"{stem}.csv", batch_dir / base):
+                if cand.is_file():
+                    return cand
             log(f"WARNING: latest_batch.txt names {name!r} but it is not in {batch_dir}")
     csvs = sorted(batch_dir.glob("batch_*.csv"), key=lambda p: (p.stat().st_mtime, p.name))
     if csvs:
