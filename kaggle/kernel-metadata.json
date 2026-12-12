@@ -1,0 +1,19 @@
+{
+  "id": "mfaizanahmed/pdc-a2-fa23-bcs-063-train",
+  "title": "PDC A2 FA23-BCS-063 Food-101 Train",
+  "code_file": "train.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": [
+    "dansbecker/food-101",
+    "mfaizanahmed/pdc-a2-fa23-bcs-063-batches",
+    "mfaizanahmed/pdc-a2-fa23-bcs-063-checkpoint"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}

@@ -1,0 +1,6 @@
+.git
+data
+kaggle
+config
+__pycache__
+*.pyc
