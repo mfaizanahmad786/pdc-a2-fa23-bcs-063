@@ -1,5 +1,5 @@
 {
-  "id": "mfaizanahmed/pdc-a2-fa23-bcs-063-train",
+  "id": "mfaizanahmed/pdc-a2-fa23-bcs-063-food-101-train",
   "title": "PDC A2 FA23-BCS-063 Food-101 Train",
   "code_file": "train.py",
   "language": "python",
@@ -8,6 +8,7 @@
   "enable_gpu": true,
   "enable_tpu": false,
   "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
   "dataset_sources": [
     "dansbecker/food-101",
     "mfaizanahmed/pdc-a2-fa23-bcs-063-batches",
