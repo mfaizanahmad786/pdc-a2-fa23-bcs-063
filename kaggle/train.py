@@ -1,16 +1,17 @@
 """PDC Assignment 2 (CSC334, Fall 2026) - FA23-BCS-063 - multi-GPU Food-101 training on Kaggle (GPU T4 x2).
 
-Handles both cases of the assignment:
   * First run  (no model.pt in the checkpoint dataset): ImageNet-pretrained ResNet-50.
-      Epoch 1 on 1 GPU (cuda:0, timed) -> weights saved to /tmp/ep1_state.pt ->
-      14 more epochs (2..15) with PyTorch DistributedDataParallel on 2 GPUs (each timed) ->
-      ONE evaluation on test.txt at the end -> /kaggle/working/model.pt and metrics.json.
-  * Retrain run (model.pt exists): load it, 5 epochs with DDP on 2 GPUs on the new batch rows
-      + 30,000 random train.txt images, evaluate once on test.txt, write model.pt and metrics.json
+      Epoch 1 on 1 GPU (cuda:0, timed) in this process -> /tmp/ep1_state.pt ->
+      epochs 2..12 (11 epochs) with DistributedDataParallel on 2 GPUs, launched with
+      torchrun as separate processes (/tmp/ddp_worker.py) -> one evaluation on test.txt ->
+      /kaggle/working/model.pt and metrics.json.   (12 epochs in total)
+  * Retrain run (model.pt exists): 5 DDP epochs on 2 GPUs on the new batch rows + 30,000 random
+      train.txt images, one evaluation on test.txt, write model.pt and metrics.json
       (gpus and train_minutes kept from the first run).
 
-Launch: Kaggle runs this script directly; the parent process prepares the data lists and launches
-the DDP workers with torch.multiprocessing.spawn (nccl).
+No torch.multiprocessing spawn is used anywhere (it hangs inside Kaggle's script execution);
+DataLoaders use the default Linux fork start method, and DDP workers are separate processes
+started by torch.distributed.run.
 """
 import os
 
@@ -20,18 +21,16 @@ import csv
 import importlib.util
 import json
 import random
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
-import torch.distributed as dist
-import torch.multiprocessing as mp
 import torch.nn as nn
 from PIL import Image
-from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import DataLoader, Dataset, DistributedSampler
+from torch.utils.data import DataLoader, Dataset
 from torchvision import models, transforms
 
 INPUT = Path("/kaggle/input")
@@ -40,19 +39,145 @@ ROLL = "fa23-bcs-063"
 STUDENT_ID = "FA23-BCS-063"
 SEED = 1234
 
-FIRST_RUN_DDP_EPOCHS = 14          # epochs 2..15 (epoch 1 runs on a single GPU)
-TOTAL_FIRST_RUN_EPOCHS = 1 + FIRST_RUN_DDP_EPOCHS
+TOTAL_FIRST_RUN_EPOCHS = 12
+FIRST_RUN_DDP_EPOCHS = TOTAL_FIRST_RUN_EPOCHS - 1   # epochs 2..12
 RETRAIN_EPOCHS = 5
 RETRAIN_EXTRA_TRAIN = 30000
-BS_PER_GPU = 64                    # 64 per GPU -> 128 effective on 2 GPUs
-WORKERS_PER_RANK = 2
+BS_1GPU = 64
+WORKERS_EP1 = 4
+PROGRESS_EVERY = 250
 
 EP1_STATE = "/tmp/ep1_state.pt"
 JOB_FILE = "/tmp/pdc_job.json"
 RESULT_FILE = "/tmp/pdc_ddp_result.json"
+FINAL_STATE = "/tmp/final_state.pt"
+WORKER_FILE = "/tmp/ddp_worker.py"
 
 MEAN = [0.485, 0.456, 0.406]
 STD = [0.229, 0.224, 0.225]
+
+import base64 as _b64
+DDP_WORKER_SRC = _b64.b64decode(
+    "IiIiRERQIHdvcmtlciBmb3IgUERDIEEyIEZBMjMtQkNTLTA2MyAobGF1bmNoZWQgYnkgdHJhaW4ucHkgdmlhIHRvcmNoLmRpc3Ry"
+    "aWJ1dGVkLnJ1bikuCgpVc2FnZTogcHl0aG9uIC1tIHRvcmNoLmRpc3RyaWJ1dGVkLnJ1biAtLXN0YW5kYWxvbmUgLS1ucHJvY19w"
+    "ZXJfbm9kZT1OIC90bXAvZGRwX3dvcmtlci5weSBKT0JfRklMRQpSZWFkcyBSQU5LIC8gTE9DQUxfUkFOSyAvIFdPUkxEX1NJWkUg"
+    "ZnJvbSB0aGUgZW52aXJvbm1lbnQgc2V0IGJ5IHRvcmNocnVuLgoiIiIKaW1wb3J0IG9zCgpvcy5lbnZpcm9uLnNldGRlZmF1bHQo"
+    "Ik9NUF9OVU1fVEhSRUFEUyIsICIyIikKCmltcG9ydCBqc29uCmltcG9ydCByYW5kb20KaW1wb3J0IHN5cwppbXBvcnQgdGltZQoK"
+    "aW1wb3J0IG51bXB5IGFzIG5wCmltcG9ydCB0b3JjaAppbXBvcnQgdG9yY2guZGlzdHJpYnV0ZWQgYXMgZGlzdAppbXBvcnQgdG9y"
+    "Y2gubm4gYXMgbm4KZnJvbSBQSUwgaW1wb3J0IEltYWdlCmZyb20gdG9yY2gubm4ucGFyYWxsZWwgaW1wb3J0IERpc3RyaWJ1dGVk"
+    "RGF0YVBhcmFsbGVsIGFzIEREUApmcm9tIHRvcmNoLnV0aWxzLmRhdGEgaW1wb3J0IERhdGFMb2FkZXIsIERhdGFzZXQsIERpc3Ry"
+    "aWJ1dGVkU2FtcGxlcgpmcm9tIHRvcmNodmlzaW9uIGltcG9ydCBtb2RlbHMsIHRyYW5zZm9ybXMKClNFRUQgPSAxMjM0CkJTX1BF"
+    "Ul9HUFUgPSA2NApXT1JLRVJTX1BFUl9SQU5LID0gMgpQUk9HUkVTU19FVkVSWSA9IDIwMApFUDFfU1RBVEUgPSAiL3RtcC9lcDFf"
+    "c3RhdGUucHQiClJFU1VMVF9GSUxFID0gIi90bXAvcGRjX2RkcF9yZXN1bHQuanNvbiIKRklOQUxfU1RBVEUgPSAiL3RtcC9maW5h"
+    "bF9zdGF0ZS5wdCIKCk1FQU4gPSBbMC40ODUsIDAuNDU2LCAwLjQwNl0KU1REID0gWzAuMjI5LCAwLjIyNCwgMC4yMjVdCgoKZGVm"
+    "IGxvZygqYSk6CiAgICBwcmludCgqYSwgZmx1c2g9VHJ1ZSkKCgpjbGFzcyBGb29kRGF0YXNldChEYXRhc2V0KToKICAgIGRlZiBf"
+    "X2luaXRfXyhzZWxmLCBzYW1wbGVzLCBpbWFnZXNfZGlyLCB0cmFuc2Zvcm0pOgogICAgICAgIHNlbGYuc2FtcGxlcyA9IHNhbXBs"
+    "ZXMKICAgICAgICBzZWxmLmltYWdlc19kaXIgPSBzdHIoaW1hZ2VzX2RpcikKICAgICAgICBzZWxmLnRyYW5zZm9ybSA9IHRyYW5z"
+    "Zm9ybQoKICAgIGRlZiBfX2xlbl9fKHNlbGYpOgogICAgICAgIHJldHVybiBsZW4oc2VsZi5zYW1wbGVzKQoKICAgIGRlZiBfX2dl"
+    "dGl0ZW1fXyhzZWxmLCBpKToKICAgICAgICByZWwsIHkgPSBzZWxmLnNhbXBsZXNbaV0KICAgICAgICB3aXRoIEltYWdlLm9wZW4o"
+    "b3MucGF0aC5qb2luKHNlbGYuaW1hZ2VzX2RpciwgcmVsICsgIi5qcGciKSkgYXMgaW06CiAgICAgICAgICAgIGltID0gaW0uY29u"
+    "dmVydCgiUkdCIikKICAgICAgICAgICAgeCA9IHNlbGYudHJhbnNmb3JtKGltKQogICAgICAgIHJldHVybiB4LCB5CgoKdHJhaW5f"
+    "dGYgPSB0cmFuc2Zvcm1zLkNvbXBvc2UoWwogICAgdHJhbnNmb3Jtcy5SYW5kb21SZXNpemVkQ3JvcCgyMjQsIHNjYWxlPSgwLjYs"
+    "IDEuMCkpLAogICAgdHJhbnNmb3Jtcy5SYW5kb21Ib3Jpem9udGFsRmxpcCgpLAogICAgdHJhbnNmb3Jtcy5Ub1RlbnNvcigpLAog"
+    "ICAgdHJhbnNmb3Jtcy5Ob3JtYWxpemUoTUVBTiwgU1REKSwKXSkKdGVzdF90ZiA9IHRyYW5zZm9ybXMuQ29tcG9zZShbCiAgICB0"
+    "cmFuc2Zvcm1zLlJlc2l6ZSgyNTYpLAogICAgdHJhbnNmb3Jtcy5DZW50ZXJDcm9wKDIyNCksCiAgICB0cmFuc2Zvcm1zLlRvVGVu"
+    "c29yKCksCiAgICB0cmFuc2Zvcm1zLk5vcm1hbGl6ZShNRUFOLCBTVEQpLApdKQoKCmRlZiBtYWtlX2xvYWRlcihzYW1wbGVzLCBp"
+    "bWFnZXNfZGlyLCB0cmFuc2Zvcm0sIGJhdGNoX3NpemUsIHRyYWluLCByYW5rLCB3b3JsZCk6CiAgICBkcyA9IEZvb2REYXRhc2V0"
+    "KHNhbXBsZXMsIGltYWdlc19kaXIsIHRyYW5zZm9ybSkKICAgIHNhbXBsZXIgPSBOb25lCiAgICBpZiB3b3JsZCA+IDE6CiAgICAg"
+    "ICAgc2FtcGxlciA9IERpc3RyaWJ1dGVkU2FtcGxlcihkcywgbnVtX3JlcGxpY2FzPXdvcmxkLCByYW5rPXJhbmssIHNodWZmbGU9"
+    "dHJhaW4sCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBkcm9wX2xhc3Q9RmFsc2UsIHNlZWQ9U0VFRCkKICAg"
+    "ICMgZGVmYXVsdCBMaW51eCBzdGFydCBtZXRob2QgKGZvcmspIC0gZG8gTk9UIHN3aXRjaCB0byBzcGF3bgogICAgbG9hZGVyID0g"
+    "RGF0YUxvYWRlcihkcywgYmF0Y2hfc2l6ZT1iYXRjaF9zaXplLCBzaHVmZmxlPSh0cmFpbiBhbmQgc2FtcGxlciBpcyBOb25lKSwg"
+    "c2FtcGxlcj1zYW1wbGVyLAogICAgICAgICAgICAgICAgICAgICAgICBudW1fd29ya2Vycz1XT1JLRVJTX1BFUl9SQU5LLCBwaW5f"
+    "bWVtb3J5PVRydWUsIGRyb3BfbGFzdD1GYWxzZSwKICAgICAgICAgICAgICAgICAgICAgICAgcGVyc2lzdGVudF93b3JrZXJzPUZh"
+    "bHNlKQogICAgcmV0dXJuIGxvYWRlciwgc2FtcGxlcgoKCmRlZiBidWlsZF9tb2RlbChudW1fY2xhc3Nlcyk6CiAgICBtb2RlbCA9"
+    "IG1vZGVscy5yZXNuZXQ1MCh3ZWlnaHRzPU5vbmUpCiAgICBtb2RlbC5mYyA9IG5uLkxpbmVhcihtb2RlbC5mYy5pbl9mZWF0dXJl"
+    "cywgbnVtX2NsYXNzZXMpCiAgICByZXR1cm4gbW9kZWwKCgpkZWYgc3luYygpOgogICAgaWYgdG9yY2guY3VkYS5pc19hdmFpbGFi"
+    "bGUoKToKICAgICAgICB0b3JjaC5jdWRhLnN5bmNocm9uaXplKCkKCgpkZWYgdHJhaW5fb25lX2Vwb2NoKG1vZGVsLCBsb2FkZXIs"
+    "IG9wdGltaXplciwgc2NhbGVyLCBjcml0ZXJpb24sIGRldmljZSwgZXBvY2hfbGFiZWwsIGlzX21haW4pOgogICAgbW9kZWwudHJh"
+    "aW4oKQogICAgdG90YWwsIGxvc3Nfc3VtLCBjb3JyZWN0ID0gMCwgMC4wLCAwCiAgICB0MCA9IHRpbWUudGltZSgpCiAgICBuX2Jh"
+    "dGNoZXMgPSBsZW4obG9hZGVyKQogICAgZm9yIGksICh4LCB5KSBpbiBlbnVtZXJhdGUobG9hZGVyLCAxKToKICAgICAgICB4ID0g"
+    "eC50byhkZXZpY2UsIG5vbl9ibG9ja2luZz1UcnVlLCBtZW1vcnlfZm9ybWF0PXRvcmNoLmNoYW5uZWxzX2xhc3QpCiAgICAgICAg"
+    "eSA9IHkudG8oZGV2aWNlLCBub25fYmxvY2tpbmc9VHJ1ZSkKICAgICAgICBvcHRpbWl6ZXIuemVyb19ncmFkKHNldF90b19ub25l"
+    "PVRydWUpCiAgICAgICAgd2l0aCB0b3JjaC5hbXAuYXV0b2Nhc3QoImN1ZGEiLCBkdHlwZT10b3JjaC5mbG9hdDE2LCBlbmFibGVk"
+    "PWRldmljZS50eXBlID09ICJjdWRhIik6CiAgICAgICAgICAgIG91dCA9IG1vZGVsKHgpCiAgICAgICAgICAgIGxvc3MgPSBjcml0"
+    "ZXJpb24ob3V0LCB5KQogICAgICAgIHNjYWxlci5zY2FsZShsb3NzKS5iYWNrd2FyZCgpCiAgICAgICAgc2NhbGVyLnN0ZXAob3B0"
+    "aW1pemVyKQogICAgICAgIHNjYWxlci51cGRhdGUoKQogICAgICAgIGJzID0geS5zaXplKDApCiAgICAgICAgdG90YWwgKz0gYnMK"
+    "ICAgICAgICBsb3NzX3N1bSArPSBmbG9hdChsb3NzLmRldGFjaCgpKSAqIGJzCiAgICAgICAgY29ycmVjdCArPSBpbnQoKG91dC5k"
+    "ZXRhY2goKS5hcmdtYXgoMSkgPT0geSkuc3VtKCkpCiAgICAgICAgaWYgaXNfbWFpbiBhbmQgKGkgJSBQUk9HUkVTU19FVkVSWSA9"
+    "PSAwIG9yIGkgPT0gbl9iYXRjaGVzKToKICAgICAgICAgICAgZWwgPSB0aW1lLnRpbWUoKSAtIHQwCiAgICAgICAgICAgIGxvZyhm"
+    "IiAgICB7ZXBvY2hfbGFiZWx9IGJhdGNoIHtpfS97bl9iYXRjaGVzfSB8IHtlbDouMGZ9cyBlbGFwc2VkIHwgIgogICAgICAgICAg"
+    "ICAgICAgZiJ7dG90YWwgLyBtYXgoZWwsIDFlLTYpOi4wZn0gaW1nL3MgcGVyIEdQVSB8IGxvc3M9e2xvc3Nfc3VtIC8gbWF4KHRv"
+    "dGFsLCAxKTouNGZ9IikKICAgIHJldHVybiBsb3NzX3N1bSAvIG1heCh0b3RhbCwgMSksIGNvcnJlY3QgLyBtYXgodG90YWwsIDEp"
+    "CgoKQHRvcmNoLm5vX2dyYWQoKQpkZWYgZXZhbHVhdGUobW9kZWwsIGxvYWRlciwgZGV2aWNlLCB3b3JsZCk6CiAgICBtb2RlbC5l"
+    "dmFsKCkKICAgIHN0YXRzID0gdG9yY2guemVyb3MoMiwgZGV2aWNlPWRldmljZSkKICAgIGZvciB4LCB5IGluIGxvYWRlcjoKICAg"
+    "ICAgICB4ID0geC50byhkZXZpY2UsIG5vbl9ibG9ja2luZz1UcnVlLCBtZW1vcnlfZm9ybWF0PXRvcmNoLmNoYW5uZWxzX2xhc3Qp"
+    "CiAgICAgICAgeSA9IHkudG8oZGV2aWNlLCBub25fYmxvY2tpbmc9VHJ1ZSkKICAgICAgICB3aXRoIHRvcmNoLmFtcC5hdXRvY2Fz"
+    "dCgiY3VkYSIsIGR0eXBlPXRvcmNoLmZsb2F0MTYsIGVuYWJsZWQ9ZGV2aWNlLnR5cGUgPT0gImN1ZGEiKToKICAgICAgICAgICAg"
+    "b3V0ID0gbW9kZWwoeCkKICAgICAgICBzdGF0c1swXSArPSAob3V0LmFyZ21heCgxKSA9PSB5KS5zdW0oKQogICAgICAgIHN0YXRz"
+    "WzFdICs9IHkuc2l6ZSgwKQogICAgaWYgd29ybGQgPiAxOgogICAgICAgIGRpc3QuYWxsX3JlZHVjZShzdGF0cywgb3A9ZGlzdC5S"
+    "ZWR1Y2VPcC5TVU0pCiAgICByZXR1cm4gZmxvYXQoc3RhdHNbMF0gLyBzdGF0c1sxXS5jbGFtcChtaW49MSkpCgoKZGVmIG1haW4o"
+    "KToKICAgIGpvYiA9IGpzb24ubG9hZChvcGVuKHN5cy5hcmd2WzFdKSkKICAgIHJhbmsgPSBpbnQob3MuZW52aXJvbi5nZXQoIlJB"
+    "TksiLCAiMCIpKQogICAgbG9jYWxfcmFuayA9IGludChvcy5lbnZpcm9uLmdldCgiTE9DQUxfUkFOSyIsICIwIikpCiAgICB3b3Js"
+    "ZCA9IGludChvcy5lbnZpcm9uLmdldCgiV09STERfU0laRSIsICIxIikpCiAgICBpc19kaXN0ID0gd29ybGQgPiAxCiAgICBpZiBp"
+    "c19kaXN0OgogICAgICAgIHRvcmNoLmN1ZGEuc2V0X2RldmljZShsb2NhbF9yYW5rKQogICAgICAgIGRpc3QuaW5pdF9wcm9jZXNz"
+    "X2dyb3VwKCJuY2NsIikKICAgIGRldmljZSA9IHRvcmNoLmRldmljZShmImN1ZGE6e2xvY2FsX3Jhbmt9IiBpZiB0b3JjaC5jdWRh"
+    "LmlzX2F2YWlsYWJsZSgpIGVsc2UgImNwdSIpCiAgICB0b3JjaC5iYWNrZW5kcy5jdWRubi5iZW5jaG1hcmsgPSBUcnVlCiAgICBy"
+    "YW5kb20uc2VlZChTRUVEICsgcmFuaykKICAgIG5wLnJhbmRvbS5zZWVkKFNFRUQgKyByYW5rKQogICAgdG9yY2gubWFudWFsX3Nl"
+    "ZWQoU0VFRCArIHJhbmspCiAgICBpc19tYWluID0gcmFuayA9PSAwCgogICAgZGVmIHJsb2coKmEpOgogICAgICAgIGlmIGlzX21h"
+    "aW46CiAgICAgICAgICAgIGxvZygqYSkKCiAgICBybG9nKGYiW2RkcF93b3JrZXJdIHJhbmsge3Jhbmt9L3t3b3JsZH0gb24ge2Rl"
+    "dmljZX0gfCAiCiAgICAgICAgIGYie3RvcmNoLmN1ZGEuZ2V0X2RldmljZV9uYW1lKGxvY2FsX3JhbmspIGlmIHRvcmNoLmN1ZGEu"
+    "aXNfYXZhaWxhYmxlKCkgZWxzZSAnY3B1J30iKQoKICAgIGNsYXNzZXMgPSBqb2JbImNsYXNzZXMiXQogICAgbW9kZSA9IGpvYlsi"
+    "bW9kZSJdCiAgICBtb2RlbCA9IGJ1aWxkX21vZGVsKGxlbihjbGFzc2VzKSkKCiAgICBpZiBtb2RlID09ICJmaXJzdCI6CiAgICAg"
+    "ICAgZXAxID0gdG9yY2gubG9hZChFUDFfU1RBVEUsIG1hcF9sb2NhdGlvbj0iY3B1Iiwgd2VpZ2h0c19vbmx5PUZhbHNlKQogICAg"
+    "ICAgIG1vZGVsLmxvYWRfc3RhdGVfZGljdChlcDFbInN0YXRlX2RpY3QiXSkKICAgIGVsc2U6CiAgICAgICAgY2twdCA9IHRvcmNo"
+    "LmxvYWQoam9iWyJja3B0X21vZGVsIl0sIG1hcF9sb2NhdGlvbj0iY3B1Iiwgd2VpZ2h0c19vbmx5PUZhbHNlKQogICAgICAgIHN0"
+    "YXRlID0gY2twdFsic3RhdGVfZGljdCJdIGlmIGlzaW5zdGFuY2UoY2twdCwgZGljdCkgYW5kICJzdGF0ZV9kaWN0IiBpbiBja3B0"
+    "IGVsc2UgY2twdAogICAgICAgIHN0YXRlID0ge2tbbGVuKCJtb2R1bGUuIik6XSBpZiBrLnN0YXJ0c3dpdGgoIm1vZHVsZS4iKSBl"
+    "bHNlIGs6IHYgZm9yIGssIHYgaW4gc3RhdGUuaXRlbXMoKX0KICAgICAgICBtb2RlbC5sb2FkX3N0YXRlX2RpY3Qoc3RhdGUpCiAg"
+    "ICBtb2RlbCA9IG1vZGVsLnRvKGRldmljZSkudG8obWVtb3J5X2Zvcm1hdD10b3JjaC5jaGFubmVsc19sYXN0KQogICAgaWYgaXNf"
+    "ZGlzdDoKICAgICAgICBtb2RlbCA9IEREUChtb2RlbCwgZGV2aWNlX2lkcz1bbG9jYWxfcmFua10sIG91dHB1dF9kZXZpY2U9bG9j"
+    "YWxfcmFuaykKICAgIGNvcmUgPSBtb2RlbC5tb2R1bGUgaWYgaXNfZGlzdCBlbHNlIG1vZGVsCgogICAgaWYgbW9kZSA9PSAiZmly"
+    "c3QiOgogICAgICAgIGNyaXRlcmlvbiA9IG5uLkNyb3NzRW50cm9weUxvc3MobGFiZWxfc21vb3RoaW5nPTAuMSkKICAgICAgICBv"
+    "cHRpbWl6ZXIgPSB0b3JjaC5vcHRpbS5BZGFtVyhtb2RlbC5wYXJhbWV0ZXJzKCksIGxyPTNlLTQsIHdlaWdodF9kZWNheT0xZS00"
+    "KQogICAgICAgIHRvdGFsX2Vwb2NocyA9IGludChqb2JbInRvdGFsX2Vwb2NocyJdKQogICAgICAgIHNjaGVkdWxlciA9IHRvcmNo"
+    "Lm9wdGltLmxyX3NjaGVkdWxlci5Db3NpbmVBbm5lYWxpbmdMUihvcHRpbWl6ZXIsIFRfbWF4PXRvdGFsX2Vwb2NocykKICAgICAg"
+    "ICBzY2FsZXIgPSB0b3JjaC5hbXAuR3JhZFNjYWxlcigiY3VkYSIsIGVuYWJsZWQ9ZGV2aWNlLnR5cGUgPT0gImN1ZGEiKQogICAg"
+    "ICAgIG9wdGltaXplci5sb2FkX3N0YXRlX2RpY3QoZXAxWyJvcHRpbWl6ZXIiXSkKICAgICAgICBzY2hlZHVsZXIubG9hZF9zdGF0"
+    "ZV9kaWN0KGVwMVsic2NoZWR1bGVyIl0pCiAgICAgICAgc2NhbGVyLmxvYWRfc3RhdGVfZGljdChlcDFbInNjYWxlciJdKQogICAg"
+    "ICAgIGVwb2NocyA9IGludChqb2JbImRkcF9lcG9jaHMiXSkKICAgICAgICBlcG9jaF9vZmZzZXQgPSAxCiAgICBlbHNlOgogICAg"
+    "ICAgIGNyaXRlcmlvbiA9IG5uLkNyb3NzRW50cm9weUxvc3MobGFiZWxfc21vb3RoaW5nPTAuMDUpCiAgICAgICAgb3B0aW1pemVy"
+    "ID0gdG9yY2gub3B0aW0uQWRhbVcobW9kZWwucGFyYW1ldGVycygpLCBscj0xZS00LCB3ZWlnaHRfZGVjYXk9MWUtNCkKICAgICAg"
+    "ICBlcG9jaHMgPSBpbnQoam9iLmdldCgiZGRwX2Vwb2NocyIsIDUpKQogICAgICAgIHRvdGFsX2Vwb2NocyA9IGVwb2NocwogICAg"
+    "ICAgIHNjaGVkdWxlciA9IHRvcmNoLm9wdGltLmxyX3NjaGVkdWxlci5Db3NpbmVBbm5lYWxpbmdMUihvcHRpbWl6ZXIsIFRfbWF4"
+    "PWVwb2NocykKICAgICAgICBzY2FsZXIgPSB0b3JjaC5hbXAuR3JhZFNjYWxlcigiY3VkYSIsIGVuYWJsZWQ9ZGV2aWNlLnR5cGUg"
+    "PT0gImN1ZGEiKQogICAgICAgIGVwb2NoX29mZnNldCA9IDAKCiAgICBsb2FkZXIsIHNhbXBsZXIgPSBtYWtlX2xvYWRlcihqb2Jb"
+    "InRyYWluX3NhbXBsZXMiXSwgam9iWyJpbWFnZXNfZGlyIl0sIHRyYWluX3RmLCBCU19QRVJfR1BVLAogICAgICAgICAgICAgICAg"
+    "ICAgICAgICAgICAgICAgICAgVHJ1ZSwgcmFuaywgd29ybGQpCiAgICBybG9nKGYiRERQIHdvcmxkIHNpemU6IHt3b3JsZH0gfCBi"
+    "YXRjaCBwZXIgR1BVOiB7QlNfUEVSX0dQVX0gKGVmZmVjdGl2ZSB7QlNfUEVSX0dQVSAqIHdvcmxkfSkgfCAiCiAgICAgICAgIGYi"
+    "d29ya2VycyBwZXIgcmFuazoge1dPUktFUlNfUEVSX1JBTkt9IHwgdHJhaW4gc2FtcGxlczoge2xlbihqb2JbJ3RyYWluX3NhbXBs"
+    "ZXMnXSl9IikKCiAgICB0aW1lcyA9IFtdCiAgICBmb3IgZSBpbiByYW5nZShlcG9jaHMpOgogICAgICAgIGlmIHNhbXBsZXIgaXMg"
+    "bm90IE5vbmU6CiAgICAgICAgICAgIHNhbXBsZXIuc2V0X2Vwb2NoKGUpCiAgICAgICAgaWYgaXNfZGlzdDoKICAgICAgICAgICAg"
+    "ZGlzdC5iYXJyaWVyKCkKICAgICAgICBzeW5jKCk7IHQwID0gdGltZS50aW1lKCkKICAgICAgICBlcCA9IGVwb2NoX29mZnNldCAr"
+    "IGUgKyAxCiAgICAgICAgbG9zcywgYWNjID0gdHJhaW5fb25lX2Vwb2NoKG1vZGVsLCBsb2FkZXIsIG9wdGltaXplciwgc2NhbGVy"
+    "LCBjcml0ZXJpb24sIGRldmljZSwKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgZiJlcG9jaCB7ZXB9L3t0b3Rh"
+    "bF9lcG9jaHN9IiwgaXNfbWFpbikKICAgICAgICBzeW5jKCkKICAgICAgICBpZiBpc19kaXN0OgogICAgICAgICAgICBkaXN0LmJh"
+    "cnJpZXIoKQogICAgICAgIGR0ID0gdGltZS50aW1lKCkgLSB0MAogICAgICAgIHRpbWVzLmFwcGVuZChkdCkKICAgICAgICBzY2hl"
+    "ZHVsZXIuc3RlcCgpCiAgICAgICAgdGFnID0gZiJbe3dvcmxkfSBHUFUgRERQXSIgaWYgbW9kZSA9PSAiZmlyc3QiIGVsc2UgZiJb"
+    "e3dvcmxkfSBHUFUgRERQIHJldHJhaW5dIgogICAgICAgIHJsb2coZiJ7dGFnfSBlcG9jaCB7ZXB9L3t0b3RhbF9lcG9jaHN9IGxv"
+    "c3M9e2xvc3M6LjRmfSB0cmFpbl9hY2M9e2FjYzouNGZ9ICIKICAgICAgICAgICAgIGYiZXBvY2hfdGltZT17ZHQ6LjFmfXMgVFdP"
+    "X0dQVV9FUE9DSF9TRUNPTkRTPXtkdDouMWZ9IikKCiAgICB0ZTAgPSB0aW1lLnRpbWUoKQogICAgdGVzdF9sb2FkZXIsIF8gPSBt"
+    "YWtlX2xvYWRlcihqb2JbInRlc3Rfc2FtcGxlcyJdLCBqb2JbImltYWdlc19kaXIiXSwgdGVzdF90ZiwgQlNfUEVSX0dQVSAqIDIs"
+    "CiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIEZhbHNlLCByYW5rLCB3b3JsZCkKICAgIGFjY190ZXN0ID0gZXZhbHVh"
+    "dGUobW9kZWwsIHRlc3RfbG9hZGVyLCBkZXZpY2UsIHdvcmxkKQogICAgcmxvZyhmInRlc3QudHh0IGV2YWx1YXRpb24gKHtsZW4o"
+    "am9iWyd0ZXN0X3NhbXBsZXMnXSl9IGltYWdlcykgdG9vayB7dGltZS50aW1lKCkgLSB0ZTA6LjFmfXMiKQoKICAgIGlmIGlzX21h"
+    "aW46CiAgICAgICAgdG9yY2guc2F2ZSh7azogdi5kZXRhY2goKS5jcHUoKSBmb3IgaywgdiBpbiBjb3JlLnN0YXRlX2RpY3QoKS5p"
+    "dGVtcygpfSwgRklOQUxfU1RBVEUpCiAgICAgICAgd2l0aCBvcGVuKFJFU1VMVF9GSUxFLCAidyIpIGFzIGY6CiAgICAgICAgICAg"
+    "IGpzb24uZHVtcCh7ImFjY3VyYWN5IjogYWNjX3Rlc3QsICJ0d29fZ3B1X2Vwb2NoX3NlY29uZHNfYWxsIjogdGltZXMsICJ3b3Js"
+    "ZCI6IHdvcmxkfSwgZikKICAgICAgICBybG9nKGYiW2RkcF93b3JrZXJdIGRvbmUuIHRlc3QgdG9wLTEgPSB7YWNjX3Rlc3Q6LjRm"
+    "fSIpCiAgICBpZiBpc19kaXN0OgogICAgICAgIGRpc3QuYmFycmllcigpCiAgICAgICAgZGlzdC5kZXN0cm95X3Byb2Nlc3NfZ3Jv"
+    "dXAoKQoKCmlmIF9fbmFtZV9fID09ICJfX21haW5fXyI6CiAgICBtYWluKCkK"
+).decode()
 
 
 def log(*a):
@@ -129,9 +254,7 @@ def find_batch_csv(batch_dir):
                     return cand
             log(f"WARNING: latest_batch.txt names {name!r} but it is not in {batch_dir}")
     csvs = sorted(batch_dir.glob("batch_*.csv"))
-    if csvs:
-        return csvs[-1]
-    return None
+    return csvs[-1] if csvs else None
 
 
 def read_batch_csv(path):
@@ -156,18 +279,17 @@ def read_batch_csv(path):
 def load_checkpoint_state(path):
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     if isinstance(ckpt, dict) and "state_dict" in ckpt:
-        state = ckpt["state_dict"]
-        classes = ckpt.get("classes")
+        state, classes = ckpt["state_dict"], ckpt.get("classes")
     else:
         state, classes = ckpt, None
     state = {k[len("module."):] if k.startswith("module.") else k: v for k, v in state.items()}
     return state, classes
 
 
-# ---------------------------------------------------------------- data
+# ---------------------------------------------------------------- data (epoch 1, single GPU)
 class FoodDataset(Dataset):
     def __init__(self, samples, images_dir, transform):
-        self.samples = samples  # list of [rel_path 'class/id', class_index]
+        self.samples = samples
         self.images_dir = str(images_dir)
         self.transform = transform
 
@@ -188,24 +310,6 @@ train_tf = transforms.Compose([
     transforms.ToTensor(),
     transforms.Normalize(MEAN, STD),
 ])
-test_tf = transforms.Compose([
-    transforms.Resize(256),
-    transforms.CenterCrop(224),
-    transforms.ToTensor(),
-    transforms.Normalize(MEAN, STD),
-])
-
-
-def make_loader(samples, images_dir, transform, batch_size, train, rank=0, world=1):
-    ds = FoodDataset(samples, images_dir, transform)
-    sampler = None
-    if world > 1:
-        sampler = DistributedSampler(ds, num_replicas=world, rank=rank, shuffle=train,
-                                     drop_last=False, seed=SEED)
-    loader = DataLoader(ds, batch_size=batch_size, shuffle=(train and sampler is None), sampler=sampler,
-                        num_workers=WORKERS_PER_RANK, pin_memory=True, drop_last=False,
-                        persistent_workers=WORKERS_PER_RANK > 0, prefetch_factor=4)
-    return loader, sampler
 
 
 def build_model(num_classes=101, pretrained=True):
@@ -220,11 +324,28 @@ def sync():
         torch.cuda.synchronize()
 
 
-# ---------------------------------------------------------------- train / eval
-def train_one_epoch(model, loader, optimizer, scaler, criterion, device):
+def run_single_gpu_epoch(job):
+    """Epoch 1 on cuda:0 in the main process (timed)."""
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    classes = job["classes"]
+    model = build_model(len(classes), pretrained=True).to(device).to(memory_format=torch.channels_last)
+    criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=TOTAL_FIRST_RUN_EPOCHS)
+    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+
+    ds = FoodDataset(job["train_samples"], job["images_dir"], train_tf)
+    # default Linux fork start method, no persistent workers
+    loader = DataLoader(ds, batch_size=BS_1GPU, shuffle=True, num_workers=WORKERS_EP1,
+                        pin_memory=True, persistent_workers=False)
+    n_batches = len(loader)
+    log(f"[1 GPU ] epoch 1/{TOTAL_FIRST_RUN_EPOCHS} starting: {len(ds)} images, {n_batches} batches, "
+        f"batch_size={BS_1GPU}, num_workers={WORKERS_EP1}")
+
     model.train()
     total, loss_sum, correct = 0, 0.0, 0
-    for x, y in loader:
+    sync(); t0 = time.time()
+    for i, (x, y) in enumerate(loader, 1):
         x = x.to(device, non_blocking=True, memory_format=torch.channels_last)
         y = y.to(device, non_blocking=True)
         optimizer.zero_grad(set_to_none=True)
@@ -236,25 +357,45 @@ def train_one_epoch(model, loader, optimizer, scaler, criterion, device):
         scaler.update()
         bs = y.size(0)
         total += bs
-        loss_sum += loss.detach().float() * bs
-        correct += (out.detach().argmax(1) == y).sum()
-    return float(loss_sum) / max(total, 1), float(correct) / max(total, 1), total
+        loss_sum += float(loss.detach()) * bs
+        correct += int((out.detach().argmax(1) == y).sum())
+        if i % PROGRESS_EVERY == 0 or i == n_batches:
+            el = time.time() - t0
+            log(f"    epoch 1 batch {i}/{n_batches} | {el:.0f}s elapsed | {total / max(el, 1e-6):.0f} img/s | "
+                f"loss={loss_sum / max(total, 1):.4f}")
+    sync(); dt = time.time() - t0
+    scheduler.step()
+    log(f"[1 GPU ] epoch 1/{TOTAL_FIRST_RUN_EPOCHS} loss={loss_sum / max(total, 1):.4f} "
+        f"train_acc={correct / max(total, 1):.4f} epoch_time={dt:.1f}s  SINGLE_GPU_EPOCH_SECONDS={dt:.1f}")
+    torch.save({
+        "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+        "optimizer": optimizer.state_dict(),
+        "scheduler": scheduler.state_dict(),
+        "scaler": scaler.state_dict(),
+    }, EP1_STATE)
+    del model, optimizer, loader, ds
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return dt
 
 
-@torch.no_grad()
-def evaluate(model, loader, device, rank=0, world=1):
-    model.eval()
-    stats = torch.zeros(2, device=device)  # correct, total
-    for x, y in loader:
-        x = x.to(device, non_blocking=True, memory_format=torch.channels_last)
-        y = y.to(device, non_blocking=True)
-        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=device.type == "cuda"):
-            out = model(x)
-        stats[0] += (out.argmax(1) == y).sum()
-        stats[1] += y.size(0)
-    if world > 1:
-        dist.all_reduce(stats, op=dist.ReduceOp.SUM)
-    return float(stats[0] / stats[1].clamp(min=1))
+# ---------------------------------------------------------------- DDP via torchrun
+def launch_ddp(job, world):
+    for f in (RESULT_FILE, FINAL_STATE):
+        if os.path.exists(f):
+            os.remove(f)
+    Path(WORKER_FILE).write_text(DDP_WORKER_SRC)
+    Path(JOB_FILE).write_text(json.dumps(job))
+    cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone",
+           f"--nproc_per_node={world}", WORKER_FILE, JOB_FILE]
+    log("Launching DDP:", " ".join(cmd))
+    env = dict(os.environ)
+    env.setdefault("OMP_NUM_THREADS", "2")
+    # stdout/stderr inherited so progress streams live into the Kaggle log
+    subprocess.run(cmd, check=True, env=env)
+    res = json.loads(Path(RESULT_FILE).read_text())
+    state = torch.load(FINAL_STATE, map_location="cpu", weights_only=False)
+    return res, state
 
 
 def save_outputs(state, classes, metrics):
@@ -267,153 +408,9 @@ def save_outputs(state, classes, metrics):
 
 def next_version(prev):
     try:
-        n = int(str(prev).split("-")[-1])
-        return f"build-{n + 1}"
+        return f"build-{int(str(prev).split('-')[-1]) + 1}"
     except Exception:
         return "build-2"
-
-
-# ---------------------------------------------------------------- single-GPU epoch 1
-def run_single_gpu_epoch(job):
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    classes = job["classes"]
-    model = build_model(len(classes), pretrained=True).to(device).to(memory_format=torch.channels_last)
-    criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=TOTAL_FIRST_RUN_EPOCHS)
-    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
-    loader, _ = make_loader(job["train_samples"], job["images_dir"], train_tf, BS_PER_GPU, train=True)
-
-    sync(); t0 = time.time()
-    loss, acc, n = train_one_epoch(model, loader, optimizer, scaler, criterion, device)
-    sync(); dt = time.time() - t0
-    scheduler.step()
-    log(f"[1 GPU ] epoch 1/{TOTAL_FIRST_RUN_EPOCHS} loss={loss:.4f} train_acc={acc:.4f} "
-        f"epoch_time={dt:.1f}s  SINGLE_GPU_EPOCH_SECONDS={dt:.1f}")
-    torch.save({
-        "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-        "optimizer": optimizer.state_dict(),
-        "scheduler": scheduler.state_dict(),
-        "scaler": scaler.state_dict(),
-    }, EP1_STATE)
-    del model, optimizer, loader
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    return dt
-
-
-# ---------------------------------------------------------------- DDP worker
-def ddp_worker(rank, world, job):
-    is_dist = world > 1
-    if is_dist:
-        os.environ["MASTER_ADDR"] = "127.0.0.1"
-        os.environ["MASTER_PORT"] = "29500"
-        torch.cuda.set_device(rank)
-        dist.init_process_group("nccl", rank=rank, world_size=world)
-    device = torch.device(f"cuda:{rank}" if torch.cuda.is_available() else "cpu")
-    torch.backends.cudnn.benchmark = True
-    random.seed(SEED + rank)
-    np.random.seed(SEED + rank)
-    torch.manual_seed(SEED + rank)
-    main = rank == 0
-
-    def rlog(*a):
-        if main:
-            log(*a)
-
-    classes = job["classes"]
-    mode = job["mode"]
-    model = build_model(len(classes), pretrained=False)
-
-    if mode == "first":
-        ep1 = torch.load(EP1_STATE, map_location="cpu", weights_only=False)
-        model.load_state_dict(ep1["state_dict"])
-    else:
-        state, _ = load_checkpoint_state(job["ckpt_model"])
-        model.load_state_dict(state)
-    model = model.to(device).to(memory_format=torch.channels_last)
-    if is_dist:
-        model = DDP(model, device_ids=[rank], output_device=rank)
-    core = model.module if is_dist else model
-
-    if mode == "first":
-        criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=1e-4)
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=TOTAL_FIRST_RUN_EPOCHS)
-        scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
-        optimizer.load_state_dict(ep1["optimizer"])
-        scheduler.load_state_dict(ep1["scheduler"])
-        scaler.load_state_dict(ep1["scaler"])
-        epochs = FIRST_RUN_DDP_EPOCHS
-        epoch_offset = 1
-        total_epochs = TOTAL_FIRST_RUN_EPOCHS
-    else:
-        criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=1e-4)
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=RETRAIN_EPOCHS)
-        scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
-        epochs = RETRAIN_EPOCHS
-        epoch_offset = 0
-        total_epochs = RETRAIN_EPOCHS
-
-    loader, sampler = make_loader(job["train_samples"], job["images_dir"], train_tf, BS_PER_GPU,
-                                  train=True, rank=rank, world=world)
-    rlog(f"DDP world size: {world} | batch per GPU: {BS_PER_GPU} (effective {BS_PER_GPU * world}) | "
-         f"workers per rank: {WORKERS_PER_RANK} | train samples: {len(job['train_samples'])}")
-
-    times = []
-    t_loop0 = time.time()
-    for e in range(epochs):
-        if sampler is not None:
-            sampler.set_epoch(e)
-        if is_dist:
-            dist.barrier()
-        sync(); t0 = time.time()
-        loss, acc, n = train_one_epoch(model, loader, optimizer, scaler, criterion, device)
-        sync()
-        if is_dist:
-            dist.barrier()
-        dt = time.time() - t0
-        times.append(dt)
-        scheduler.step()
-        ep = epoch_offset + e + 1
-        tag = f"[{world} GPU DDP]" if mode == "first" else f"[{world} GPU DDP retrain]"
-        rlog(f"{tag} epoch {ep}/{total_epochs} loss={loss:.4f} train_acc={acc:.4f} "
-             f"epoch_time={dt:.1f}s TWO_GPU_EPOCH_SECONDS={dt:.1f}")
-    loop_sec = time.time() - t_loop0
-
-    # ---- single evaluation on test.txt at the end (distributed across the GPUs)
-    te0 = time.time()
-    test_loader, _ = make_loader(job["test_samples"], job["images_dir"], test_tf, BS_PER_GPU * 2,
-                                 train=False, rank=rank, world=world)
-    acc_test = evaluate(model, test_loader, device, rank, world)
-    eval_sec = time.time() - te0
-    rlog(f"test.txt evaluation ({len(job['test_samples'])} images) took {eval_sec:.1f}s")
-
-    if main:
-        result = {
-            "accuracy": acc_test,
-            "two_gpu_epoch_seconds_all": times,
-            "ddp_loop_sec": loop_sec,
-            "eval_sec": eval_sec,
-            "world": world,
-        }
-        torch.save({k: v.detach().cpu() for k, v in core.state_dict().items()}, "/tmp/final_state.pt")
-        Path(RESULT_FILE).write_text(json.dumps(result))
-    if is_dist:
-        dist.barrier()
-        dist.destroy_process_group()
-
-
-def launch_ddp(job, world):
-    if os.path.exists(RESULT_FILE):
-        os.remove(RESULT_FILE)
-    Path(JOB_FILE).write_text(json.dumps(job))
-    if world > 1:
-        mp.spawn(ddp_worker, args=(world, job), nprocs=world, join=True)
-    else:
-        ddp_worker(0, 1, job)
-    return json.loads(Path(RESULT_FILE).read_text())
 
 
 # ---------------------------------------------------------------- main
@@ -460,24 +457,25 @@ def main():
     if ckpt_model is None:
         # ============================================================ FIRST RUN
         log("\n##### FIRST RUN: ImageNet-pretrained ResNet-50 on train.txt #####")
-        log("Plan: epoch 1 on 1 GPU (timed) + epochs 2..15 with DDP on 2 GPUs (timed); "
-            "test evaluation only once at the end.")
+        log(f"Plan: epoch 1 on 1 GPU (timed) + epochs 2..{TOTAL_FIRST_RUN_EPOCHS} with DDP on {world} GPUs "
+            f"(timed) = {TOTAL_FIRST_RUN_EPOCHS} epochs; test evaluation only once at the end.")
         job = {
             "mode": "first",
             "classes": classes,
             "images_dir": images_dir,
+            "total_epochs": TOTAL_FIRST_RUN_EPOCHS,
+            "ddp_epochs": FIRST_RUN_DDP_EPOCHS,
             "train_samples": [[r, cls_to_idx[r.split("/")[0]]] for r in train_ids],
             "test_samples": [[r, cls_to_idx[r.split("/")[0]]] for r in test_ids],
         }
         t_train0 = time.time()
         one_gpu_sec = run_single_gpu_epoch(job)
-        res = launch_ddp(job, world)
+        res, state = launch_ddp(job, world)
         train_minutes = (time.time() - t_train0) / 60.0
 
         final_acc = res["accuracy"]
         two_times = res["two_gpu_epoch_seconds_all"]
         two_gpu_sec = float(np.mean(two_times)) if two_times else None
-        state = torch.load("/tmp/final_state.pt", map_location="cpu", weights_only=False)
 
         log("=" * 70)
         log(f"FINAL test top-1 accuracy: {final_acc:.4f}")
@@ -499,7 +497,7 @@ def main():
             "two_gpu_epoch_sec": round(two_gpu_sec, 1) if two_gpu_sec else None,
             "two_gpu_epoch_seconds_all": [round(t, 1) for t in two_times],
             "epochs": TOTAL_FIRST_RUN_EPOCHS,
-            "parallelism": "DistributedDataParallel",
+            "parallelism": "DistributedDataParallel (torchrun)",
         }
         save_outputs(state, classes, metrics)
         return
@@ -542,14 +540,14 @@ def main():
         "classes": classes,
         "images_dir": images_dir,
         "ckpt_model": str(ckpt_model),
+        "ddp_epochs": RETRAIN_EPOCHS,
         "train_samples": samples,
         "test_samples": [[r, cls_to_idx[r.split("/")[0]]] for r in test_ids],
     }
     t_rt0 = time.time()
-    res = launch_ddp(job, world)
+    res, state = launch_ddp(job, world)
     rt_minutes = (time.time() - t_rt0) / 60.0
     final_acc = res["accuracy"]
-    state = torch.load("/tmp/final_state.pt", map_location="cpu", weights_only=False)
 
     log("=" * 70)
     log(f"FINAL test top-1 accuracy after retrain: {final_acc:.4f}")
@@ -572,5 +570,4 @@ def main():
 
 
 if __name__ == "__main__":
-    mp.set_start_method("spawn", force=True)
     main()
